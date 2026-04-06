@@ -20,9 +20,20 @@ type PaintPayload = {
   selected: boolean
 }
 
+type AdminPasswordPayload = {
+  password: string
+}
+
+type AdminPaintPayload = {
+  password: string
+  slotIndexes: number[]
+  selected: boolean
+}
+
 type Env = {
   SCHEDULE_ROOM: DurableObjectNamespace<ScheduleRoom>
   ASSETS?: Fetcher
+  ADMIN_PASSWORD?: string
 }
 
 const ROOM_ID = 'global'
@@ -42,6 +53,10 @@ function json(value: unknown, status = 200): Response {
 
 function badRequest(message: string): Response {
   return json({ error: message }, 400)
+}
+
+function unauthorized(message: string): Response {
+  return json({ error: message }, 401)
 }
 
 function parseJson<T>(input: string): T | null {
@@ -103,10 +118,12 @@ function normalizeState(state: ScheduleState): ScheduleState {
 
 export class ScheduleRoom extends DurableObject<Env> {
   private readonly state: DurableObjectState
+  private readonly runtimeEnv: Env
 
-  constructor(state: DurableObjectState, _env: Env) {
-    super(state, _env)
+  constructor(state: DurableObjectState, env: Env) {
+    super(state, env)
     this.state = state
+    this.runtimeEnv = env
   }
 
   async fetch(request: Request): Promise<Response> {
@@ -179,6 +196,63 @@ export class ScheduleRoom extends DurableObject<Env> {
           delete state.slots[key]
         } else {
           state.slots[key] = Array.from(members)
+        }
+      }
+
+      await this.saveState(state)
+      return json({ ok: true })
+    }
+
+    if (request.method === 'POST' && url.pathname === '/admin/verify') {
+      const payload = parseJson<AdminPasswordPayload>(await request.text())
+      if (!payload || typeof payload.password !== 'string' || !payload.password) {
+        return badRequest('Admin password payload is invalid.')
+      }
+
+      const expectedPassword = this.runtimeEnv.ADMIN_PASSWORD
+      if (!expectedPassword) {
+        return json({ error: 'Admin password is not configured.' }, 503)
+      }
+      if (payload.password !== expectedPassword) {
+        return unauthorized('Admin password is incorrect.')
+      }
+
+      return json({ ok: true })
+    }
+
+    if (request.method === 'POST' && url.pathname === '/admin/paint') {
+      const payload = parseJson<AdminPaintPayload>(await request.text())
+      if (
+        !payload ||
+        typeof payload.password !== 'string' ||
+        !payload.password ||
+        !Array.isArray(payload.slotIndexes) ||
+        typeof payload.selected !== 'boolean'
+      ) {
+        return badRequest('Admin paint payload is invalid.')
+      }
+
+      const expectedPassword = this.runtimeEnv.ADMIN_PASSWORD
+      if (!expectedPassword) {
+        return json({ error: 'Admin password is not configured.' }, 503)
+      }
+      if (payload.password !== expectedPassword) {
+        return unauthorized('Admin password is incorrect.')
+      }
+
+      const state = await this.loadState()
+      const allUserIds = Object.keys(state.users)
+      const normalizedIndexes = Array.from(new Set(payload.slotIndexes))
+      for (const slotIndex of normalizedIndexes) {
+        if (!isValidSlotIndex(slotIndex)) {
+          return badRequest('slotIndexes contains an invalid slot index.')
+        }
+
+        const key = String(slotIndex)
+        if (payload.selected && allUserIds.length > 0) {
+          state.slots[key] = allUserIds
+        } else {
+          delete state.slots[key]
         }
       }
 

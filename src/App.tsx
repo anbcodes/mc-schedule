@@ -172,6 +172,38 @@ function formatSlotRange(anchorStartMs: number, slotIndex: number): string {
   return `${startLabel} - ${endLabel}`
 }
 
+function localMidnight(ms: number): number {
+  const date = new Date(ms)
+  date.setHours(0, 0, 0, 0)
+  return date.getTime()
+}
+
+function localSlotToStorageSlotIndex(
+  localSlotIndex: number,
+  localAnchorStartMs: number,
+  storageAnchorStartMs: number,
+): number | null {
+  const timestamp = localAnchorStartMs + localSlotIndex * SLOT_MS
+  const storageSlotIndex = Math.round((timestamp - storageAnchorStartMs) / SLOT_MS)
+  if (storageSlotIndex < 0 || storageSlotIndex >= TOTAL_SLOTS) {
+    return null
+  }
+  return storageSlotIndex
+}
+
+function storageSlotToLocalSlotIndex(
+  storageSlotIndex: number,
+  localAnchorStartMs: number,
+  storageAnchorStartMs: number,
+): number | null {
+  const timestamp = storageAnchorStartMs + storageSlotIndex * SLOT_MS
+  const localSlotIndex = Math.round((timestamp - localAnchorStartMs) / SLOT_MS)
+  if (localSlotIndex < 0 || localSlotIndex >= TOTAL_SLOTS) {
+    return null
+  }
+  return localSlotIndex
+}
+
 function cellToSlots(pageStartDay: number, cell: SlotCell): number[] {
   const dayOffset = pageStartDay + cell.dayInPage
   if (dayOffset < 0 || dayOffset >= TOTAL_DAYS) {
@@ -237,6 +269,7 @@ function App() {
   const [infoSlotIndex, setInfoSlotIndex] = useState<number | null>(null)
   const [pageIndex, setPageIndex] = useState(0)
   const [error, setError] = useState<string>('')
+  const [adminPassword, setAdminPassword] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [canvasSize, setCanvasSize] = useState({ width: 0, height: 0, dpr: 1 })
   const gestureRef = useRef<GestureState | null>(null)
@@ -245,6 +278,8 @@ function App() {
   const canvasLayoutRef = useRef<CanvasLayout | null>(null)
 
   const pageStartDay = pageIndex * DAYS_PER_PAGE
+  const localAnchorStartMs = localMidnight(Date.now())
+  const adminMode = adminPassword !== null
 
   const goNextPage = useCallback(() => {
     setPageIndex((prev) => (prev + 1) % TOTAL_PAGES)
@@ -301,6 +336,46 @@ function App() {
   }, [loadSchedule, profile, syncProfile])
 
   useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.repeat || !event.ctrlKey || event.key.toLowerCase() !== 'e') {
+        return
+      }
+      event.preventDefault()
+
+      if (adminMode) {
+        setAdminPassword(null)
+        return
+      }
+
+      const entered = window.prompt('Enter admin password')
+      if (entered === null) {
+        return
+      }
+      const password = entered.trim()
+      if (!password) {
+        setError('Admin password is required.')
+        return
+      }
+
+      void (async () => {
+        try {
+          await apiRequest<{ ok: true }>('/api/admin/verify', {
+            method: 'POST',
+            body: JSON.stringify({ password }),
+          })
+          setAdminPassword(password)
+          setError('')
+        } catch (adminError) {
+          setError(extractErrorMessage(adminError))
+        }
+      })()
+    }
+
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [adminMode])
+
+  useEffect(() => {
     const host = canvasHostRef.current
     if (!host) {
       return
@@ -331,16 +406,28 @@ function App() {
     }
 
     for (const [slotKey, userIds] of Object.entries(schedule.slots)) {
-      const slotIndex = Number(slotKey)
-      if (!Number.isInteger(slotIndex) || slotIndex < 0 || slotIndex >= TOTAL_SLOTS) {
+      const storageSlotIndex = Number(slotKey)
+      if (
+        !Number.isInteger(storageSlotIndex) ||
+        storageSlotIndex < 0 ||
+        storageSlotIndex >= TOTAL_SLOTS
+      ) {
+        continue
+      }
+      const localSlotIndex = storageSlotToLocalSlotIndex(
+        storageSlotIndex,
+        localAnchorStartMs,
+        schedule.anchorStartMs,
+      )
+      if (localSlotIndex === null) {
         continue
       }
       if (userIds.includes(profile.id)) {
-        selected.add(slotIndex)
+        selected.add(localSlotIndex)
       }
     }
     return selected
-  }, [profile, schedule])
+  }, [localAnchorStartMs, profile, schedule])
 
   const playersBySlot = useMemo(() => {
     const output: PlayerProfile[][] = Array.from({ length: TOTAL_SLOTS }, () => [])
@@ -349,34 +436,80 @@ function App() {
     }
 
     for (const [slotKey, userIds] of Object.entries(schedule.slots)) {
-      const slotIndex = Number(slotKey)
-      if (!Number.isInteger(slotIndex) || slotIndex < 0 || slotIndex >= TOTAL_SLOTS) {
+      const storageSlotIndex = Number(slotKey)
+      if (
+        !Number.isInteger(storageSlotIndex) ||
+        storageSlotIndex < 0 ||
+        storageSlotIndex >= TOTAL_SLOTS
+      ) {
         continue
       }
-      output[slotIndex] = userIds
+      const localSlotIndex = storageSlotToLocalSlotIndex(
+        storageSlotIndex,
+        localAnchorStartMs,
+        schedule.anchorStartMs,
+      )
+      if (localSlotIndex === null) {
+        continue
+      }
+      const nextUsers = userIds
         .map((id) => schedule.users[id])
         .filter((user): user is PlayerProfile => Boolean(user))
+      if (output[localSlotIndex].length === 0) {
+        output[localSlotIndex] = nextUsers
+        continue
+      }
+      const merged = new Map(output[localSlotIndex].map((player) => [player.id, player]))
+      for (const player of nextUsers) {
+        merged.set(player.id, player)
+      }
+      output[localSlotIndex] = Array.from(merged.values())
     }
     return output
-  }, [schedule])
+  }, [localAnchorStartMs, schedule])
 
   const applyLocalPaintSlots = useCallback(
     (slotIndexes: number[], selected: boolean) => {
-      if (!profile || slotIndexes.length === 0) {
+      if (slotIndexes.length === 0 || (!profile && !adminMode)) {
         return
       }
       setSchedule((previous) => {
         if (!previous) {
           return previous
         }
+        const allUserIds = Object.keys(previous.users)
         const nextSlots = { ...previous.slots }
-        for (const slotIndex of slotIndexes) {
-          const slotKey = String(slotIndex)
+        for (const localSlotIndex of slotIndexes) {
+          const storageSlotIndex = localSlotToStorageSlotIndex(
+            localSlotIndex,
+            localAnchorStartMs,
+            previous.anchorStartMs,
+          )
+          if (storageSlotIndex === null) {
+            continue
+          }
+          const slotKey = String(storageSlotIndex)
+
+          if (adminMode) {
+            if (selected && allUserIds.length > 0) {
+              nextSlots[slotKey] = allUserIds
+            } else {
+              delete nextSlots[slotKey]
+            }
+            continue
+          }
+
           const existing = nextSlots[slotKey] ?? []
           const nextMembers = new Set(existing)
           if (selected) {
+            if (!profile) {
+              continue
+            }
             nextMembers.add(profile.id)
           } else {
+            if (!profile) {
+              continue
+            }
             nextMembers.delete(profile.id)
           }
           if (nextMembers.size === 0) {
@@ -391,30 +524,63 @@ function App() {
         }
       })
     },
-    [profile],
+    [adminMode, localAnchorStartMs, profile],
   )
 
   const commitPaint = useCallback(
     async (slotIndexes: number[], selected: boolean) => {
-      if (!profile || slotIndexes.length === 0) {
+      if (!schedule || slotIndexes.length === 0 || (!profile && !adminMode)) {
+        return
+      }
+      const storageSlotIndexes = Array.from(
+        new Set(
+          slotIndexes
+            .map((localSlotIndex) =>
+              localSlotToStorageSlotIndex(localSlotIndex, localAnchorStartMs, schedule.anchorStartMs),
+            )
+            .filter((slotIndex): slotIndex is number => slotIndex !== null),
+        ),
+      )
+      if (storageSlotIndexes.length === 0) {
         return
       }
       try {
-        await apiRequest<{ ok: true }>('/api/paint', {
-          method: 'POST',
-          body: JSON.stringify({
-            userId: profile.id,
-            slotIndexes,
-            selected,
-          }),
-        })
+        if (adminMode) {
+          if (!adminPassword) {
+            return
+          }
+          await apiRequest<{ ok: true }>('/api/admin/paint', {
+            method: 'POST',
+            body: JSON.stringify({
+              password: adminPassword,
+              slotIndexes: storageSlotIndexes,
+              selected,
+            }),
+          })
+        } else {
+          if (!profile) {
+            return
+          }
+          await apiRequest<{ ok: true }>('/api/paint', {
+            method: 'POST',
+            body: JSON.stringify({
+              userId: profile.id,
+              slotIndexes: storageSlotIndexes,
+              selected,
+            }),
+          })
+        }
         setError('')
-      } catch {
-        setError('Could not save the latest change. Re-syncing…')
+      } catch (paintError) {
+        if (adminMode) {
+          setError(extractErrorMessage(paintError))
+        } else {
+          setError('Could not save the latest change. Re-syncing…')
+        }
         void loadSchedule().catch(() => undefined)
       }
     },
-    [loadSchedule, profile],
+    [adminMode, adminPassword, loadSchedule, localAnchorStartMs, profile, schedule],
   )
 
   const clearLongPressTimer = useCallback((gesture: GestureState) => {
@@ -556,7 +722,9 @@ function App() {
       return
     }
 
-    const shouldSelect = slotIndex !== null ? !selectedByMe.has(slotIndex) : false
+    const slotHasPlayers = slotIndex !== null ? (playersBySlot[slotIndex]?.length ?? 0) > 0 : false
+    const shouldSelect =
+      slotIndex !== null ? (adminMode ? !slotHasPlayers : !selectedByMe.has(slotIndex)) : false
     event.currentTarget.setPointerCapture(event.pointerId)
     const gesture: GestureState = {
       pointerId: event.pointerId,
@@ -707,7 +875,7 @@ function App() {
     ctx.font = '600 10px Inter, system-ui, sans-serif'
     for (let day = 0; day < DAYS_PER_PAGE; day += 1) {
       const x = leftGutter + day * colWidth * 2
-      const dayLabel = formatDay(schedule?.anchorStartMs ?? Date.now(), pageStartDay + day)
+      const dayLabel = formatDay(localAnchorStartMs, pageStartDay + day)
       ctx.fillText(dayLabel, x + colWidth, 11)
     }
 
@@ -799,7 +967,7 @@ function App() {
       ctx.lineTo(width, y)
       ctx.stroke()
     }
-  }, [canvasSize, pageStartDay, playersBySlot, schedule?.anchorStartMs, selectedByMe])
+  }, [canvasSize, localAnchorStartMs, pageStartDay, playersBySlot, selectedByMe])
 
   const infoPlayers = useMemo(() => {
     if (infoSlotIndex === null) {
@@ -823,6 +991,7 @@ function App() {
           <h1>Minecraft Schedule</h1>
           <p>
             Days {pageStartHuman}-{pageEndHuman} of {TOTAL_DAYS}
+            {adminMode ? ' (Admin mode)' : ''}
           </p>
         </div>
         <div className="header-actions">
@@ -870,6 +1039,8 @@ function App() {
         <div className="modal-backdrop" onClick={() => profile && setShowProfileDialog(false)}>
           <div className="modal-card" onClick={(event) => event.stopPropagation()}>
             <h2>{profile ? 'Edit profile' : 'Pick your avatar + name'}</h2>
+            <p>Tap or drag squares to mark availability by hour.</p>
+            <p>Hold down on a square to see who else is available at that hour.</p>
             <form onSubmit={handleProfileSubmit} className="profile-form">
               <label htmlFor="player-name">Name</label>
               <input
@@ -920,6 +1091,7 @@ function App() {
             <p>Drag paints continuously with interpolation, so skips are filled.</p>
             <p>Swipe left or right to move between pages.</p>
             <p>Long press a square to see who marked that hour.</p>
+            <p>Press Ctrl+E to toggle admin mode (password required).</p>
             <p>Use → to page through 12 days in groups of 3.</p>
             <button type="button" onClick={() => setShowHelp(false)}>
               Close
@@ -932,8 +1104,8 @@ function App() {
         <div className="modal-backdrop" onClick={() => setInfoSlotIndex(null)}>
           <div className="modal-card" onClick={(event) => event.stopPropagation()}>
             <h2>Hour details</h2>
-            <p>{formatDay(schedule.anchorStartMs, Math.floor(infoSlotIndex / SLOTS_PER_DAY))}</p>
-            <p>{formatSlotRange(schedule.anchorStartMs, infoSlotIndex)}</p>
+            <p>{formatDay(localAnchorStartMs, Math.floor(infoSlotIndex / SLOTS_PER_DAY))}</p>
+            <p>{formatSlotRange(localAnchorStartMs, infoSlotIndex)}</p>
             <div className="info-list">
               {infoPlayers.length === 0 ? (
                 <p>No players marked yet.</p>

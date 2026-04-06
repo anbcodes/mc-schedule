@@ -14,6 +14,7 @@ Players choose an avatar + name, paint 1-hour availability slots, and view who i
 - First-run profile modal (avatar + display name)
 - Canvas-rendered condensed grid with no main-page scrolling
 - 12-day schedule with 1-hour slots
+- Local-time rendering for dates/hours with UTC-backed slot storage
 - 3-day page view with next-arrow paging across 4 total pages
 - 12x6 block grid (12 time rows, 3 days with AM/PM columns)
 - Drag-to-paint selection behavior:
@@ -25,6 +26,7 @@ Players choose an avatar + name, paint 1-hour availability slots, and view who i
 - Safe-area-aware layout for iOS browser/standalone UI insets
 - Per-slot avatar markers showing who marked availability
 - Long press a slot for detailed slot/player dialog
+- Admin mode (Ctrl+E) for password-protected edits across all users
 - Help icon and instructions modal
 - Mobile-first full-screen layout, desktop-friendly scaling
 
@@ -41,6 +43,14 @@ Run the Worker API (port 8787):
 ```bash
 npm run dev:worker
 ```
+
+To enable admin mode, set a Worker secret:
+
+```bash
+npx wrangler secret put ADMIN_PASSWORD
+```
+
+For local development, you can also define `ADMIN_PASSWORD=...` in `.dev.vars`.
 
 In another terminal, run the Vite frontend (port 5173):
 
