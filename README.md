@@ -52,6 +52,24 @@ npx wrangler secret put ADMIN_PASSWORD
 
 For local development, you can also define `ADMIN_PASSWORD=...` in `.dev.vars`.
 
+### One-time legacy slot migration (production)
+
+If existing slots appear shifted after the UTC/local update, deploy once with:
+
+```bash
+npx wrangler secret put LEGACY_SLOT_SHIFT_HOURS
+```
+
+Use `8` for the first correction (v2). If this secret is not set, v2 defaults to `8`.
+
+If data is still shifted by +12h after v2 (e.g. Monday 8pm shown as Tuesday 8am), deploy v3 correction:
+
+```bash
+npx wrangler secret put LEGACY_SLOT_SHIFT_HOURS_V3
+```
+
+Set it to `12` (default is `12` if unset). Durable Object state migrates once per version and will not rerun after version `3`.
+
 In another terminal, run the Vite frontend (port 5173):
 
 ```bash

@@ -10,6 +10,7 @@ type ScheduleState = {
   anchorStartMs: number
   users: Record<string, PlayerProfile>
   slots: Record<string, string[]>
+  version?: number
 }
 
 type ProfilePayload = PlayerProfile
@@ -34,12 +35,17 @@ type Env = {
   SCHEDULE_ROOM: DurableObjectNamespace<ScheduleRoom>
   ASSETS?: Fetcher
   ADMIN_PASSWORD?: string
+  LEGACY_SLOT_SHIFT_HOURS?: string
+  LEGACY_SLOT_SHIFT_HOURS_V3?: string
 }
 
 const ROOM_ID = 'global'
 const SLOT_COUNT = 24 * 12
 const SLOT_MS = 60 * 60 * 1000
 const STORAGE_KEY = 'state'
+const STATE_VERSION = 3
+const DEFAULT_LEGACY_SLOT_SHIFT_HOURS_V2 = 8
+const DEFAULT_LEGACY_SLOT_SHIFT_HOURS_V3 = 12
 
 function json(value: unknown, status = 200): Response {
   return new Response(JSON.stringify(value), {
@@ -76,6 +82,70 @@ function isValidSlotIndex(slotIndex: number): boolean {
   return Number.isInteger(slotIndex) && slotIndex >= 0 && slotIndex < SLOT_COUNT
 }
 
+function parseShiftHours(raw: string | undefined, fallback: number): number {
+  if (!raw) {
+    return fallback
+  }
+  const parsed = Number(raw)
+  if (!Number.isInteger(parsed) || Math.abs(parsed) >= SLOT_COUNT) {
+    return fallback
+  }
+  return parsed
+}
+
+function legacySlotShiftHoursForVersion(env: Env, toVersion: number): number {
+  if (toVersion === 2) {
+    return parseShiftHours(env.LEGACY_SLOT_SHIFT_HOURS, DEFAULT_LEGACY_SLOT_SHIFT_HOURS_V2)
+  }
+  if (toVersion === 3) {
+    return parseShiftHours(env.LEGACY_SLOT_SHIFT_HOURS_V3, DEFAULT_LEGACY_SLOT_SHIFT_HOURS_V3)
+  }
+  return 0
+}
+
+function migrateLegacySlotIndexes(
+  state: ScheduleState,
+  shiftHours: number,
+  toVersion: number,
+): ScheduleState {
+  if (shiftHours === 0) {
+    return {
+      ...state,
+      version: toVersion,
+    }
+  }
+
+  const migratedSlots: Record<string, string[]> = {}
+  for (const [slotKey, userIds] of Object.entries(state.slots)) {
+    const oldIndex = Number(slotKey)
+    const migratedIndex = oldIndex - shiftHours
+    if (!isValidSlotIndex(oldIndex) || !isValidSlotIndex(migratedIndex)) {
+      continue
+    }
+
+    const deduped = Array.from(new Set(userIds)).filter(
+      (id) => typeof id === 'string' && id in state.users,
+    )
+    if (deduped.length === 0) {
+      continue
+    }
+
+    const migratedKey = String(migratedIndex)
+    const merged = new Set(migratedSlots[migratedKey] ?? [])
+    for (const userId of deduped) {
+      merged.add(userId)
+    }
+    migratedSlots[migratedKey] = Array.from(merged)
+  }
+
+  return {
+    anchorStartMs: state.anchorStartMs,
+    users: state.users,
+    slots: migratedSlots,
+    version: toVersion,
+  }
+}
+
 function normalizeState(state: ScheduleState): ScheduleState {
   const nowAnchor = utcMidnight(Date.now())
   const delta = Math.floor((nowAnchor - state.anchorStartMs) / SLOT_MS)
@@ -89,6 +159,7 @@ function normalizeState(state: ScheduleState): ScheduleState {
       anchorStartMs: nowAnchor,
       users: state.users,
       slots: {},
+      version: state.version,
     }
   }
 
@@ -113,6 +184,7 @@ function normalizeState(state: ScheduleState): ScheduleState {
     anchorStartMs: nowAnchor,
     users: state.users,
     slots: nextSlots,
+    version: state.version,
   }
 }
 
@@ -265,17 +337,34 @@ export class ScheduleRoom extends DurableObject<Env> {
 
   private async loadState(): Promise<ScheduleState> {
     const existing = await this.state.storage.get<ScheduleState>(STORAGE_KEY)
-    const initial: ScheduleState =
+    let initial: ScheduleState =
       existing ??
       ({
         anchorStartMs: utcMidnight(Date.now()),
         users: {},
         slots: {},
+        version: STATE_VERSION,
       } satisfies ScheduleState)
+
+    let shouldPersist = false
+    if (existing && (existing.version ?? 1) < STATE_VERSION) {
+      let working = initial
+      let currentVersion = working.version ?? 1
+      while (currentVersion < STATE_VERSION) {
+        const toVersion = currentVersion + 1
+        const shiftHours = legacySlotShiftHoursForVersion(this.runtimeEnv, toVersion)
+        working = migrateLegacySlotIndexes(working, shiftHours, toVersion)
+        currentVersion = toVersion
+      }
+      initial = working
+      shouldPersist = true
+    }
 
     const normalized = normalizeState(initial)
     if (
+      shouldPersist ||
       normalized.anchorStartMs !== initial.anchorStartMs ||
+      normalized.version !== initial.version ||
       Object.keys(normalized.slots).length !== Object.keys(initial.slots).length
     ) {
       await this.state.storage.put(STORAGE_KEY, normalized)
@@ -284,7 +373,10 @@ export class ScheduleRoom extends DurableObject<Env> {
   }
 
   private async saveState(state: ScheduleState): Promise<void> {
-    await this.state.storage.put(STORAGE_KEY, state)
+    await this.state.storage.put(STORAGE_KEY, {
+      ...state,
+      version: STATE_VERSION,
+    } satisfies ScheduleState)
   }
 }
 
